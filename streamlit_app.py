@@ -68,7 +68,7 @@ def corpus_context(text: str) -> str:
 def provider_configs():
     providers = [
         ("OpenAI", "OPENAI_API_KEY", "OPENAI_API_BASE", "OPENAI_MODEL", "https://api.openai.com/v1", "gpt-4o-mini"),
-        ("Gemini", "GEMINI_API_KEY", "GEMINI_API_BASE", "GEMINI_MODEL", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash-lite"),
+        ("Gemini", "GEMINI_API_KEY", "GEMINI_API_BASE", "GEMINI_MODEL", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.5-flash-lite"),
         ("OpenRouter", "OPENROUTER_API_KEY", "OPENROUTER_API_BASE", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1", "openrouter/free"),
         ("Groq", "GROQ_API_KEY", "GROQ_API_BASE", "GROQ_MODEL", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
         ("DeepSeek", "DEEPSEEK_API_KEY", "DEEPSEEK_API_BASE", "DEEPSEEK_MODEL", "https://api.deepseek.com", "deepseek-chat"),
