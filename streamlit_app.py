@@ -9,6 +9,8 @@ from pathlib import Path
 import streamlit as st
 from docx import Document
 from openai import OpenAI
+from google import genai
+from google.genai import types
 
 MAX_TEXT_CHARS = 30000
 MAX_DOCX_BYTES = 20 * 1024 * 1024
@@ -66,8 +68,8 @@ def corpus_context(text: str) -> str:
 def provider_configs():
     providers = [
         ("OpenAI", "OPENAI_API_KEY", "OPENAI_API_BASE", "OPENAI_MODEL", "https://api.openai.com/v1", "gpt-4o-mini"),
-        ("Gemini", "GEMINI_API_KEY", "GEMINI_API_BASE", "GEMINI_MODEL", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash"),
-        ("OpenRouter", "OPENROUTER_API_KEY", "OPENROUTER_API_BASE", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-8b-instruct:free"),
+        ("Gemini", "GEMINI_API_KEY", "GEMINI_API_BASE", "GEMINI_MODEL", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash-lite"),
+        ("OpenRouter", "OPENROUTER_API_KEY", "OPENROUTER_API_BASE", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1", "openrouter/free"),
         ("Groq", "GROQ_API_KEY", "GROQ_API_BASE", "GROQ_MODEL", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
         ("DeepSeek", "DEEPSEEK_API_KEY", "DEEPSEEK_API_BASE", "DEEPSEEK_MODEL", "https://api.deepseek.com", "deepseek-chat"),
     ]
@@ -86,16 +88,31 @@ def chat_completion(messages, temperature=0.88, max_tokens=None):
     failures = []
     for cfg in configs:
         try:
-            client = OpenAI(api_key=cfg["key"], base_url=cfg["base"], timeout=120.0, max_retries=2)
-            kwargs = {"model": cfg["model"], "temperature": temperature, "messages": messages}
-            if max_tokens: kwargs["max_tokens"] = max_tokens
-            response = client.chat.completions.create(**kwargs)
-            content = response.choices[0].message.content if response.choices else ""
+            if cfg["name"] == "Gemini":
+                client = genai.Client(api_key=cfg["key"])
+                system_parts = [m["content"] for m in messages if m["role"] == "system"]
+                user_parts = [m["content"] for m in messages if m["role"] != "system"]
+                response = client.models.generate_content(
+                    model=cfg["model"],
+                    contents="\n\n".join(user_parts),
+                    config=types.GenerateContentConfig(
+                        system_instruction="\n\n".join(system_parts),
+                        temperature=temperature,
+                        max_output_tokens=max_tokens or 6000,
+                    ),
+                )
+                content = response.text or ""
+            else:
+                client = OpenAI(api_key=cfg["key"], base_url=cfg["base"], timeout=120.0, max_retries=2)
+                kwargs = {"model": cfg["model"], "temperature": temperature, "messages": messages}
+                if max_tokens: kwargs["max_tokens"] = max_tokens
+                response = client.chat.completions.create(**kwargs)
+                content = response.choices[0].message.content if response.choices else ""
             if content:
                 return content, cfg["name"]
             failures.append(f"{cfg['name']}: empty response")
         except Exception as exc:
-            failures.append(f"{cfg['name']}: {type(exc).__name__}")
+            failures.append(f"{cfg['name']}: {type(exc).__name__}: {str(exc)[:120]}")
     raise RuntimeError("All configured AI providers failed. Check API keys, quotas, model names, and Logs. " + " | ".join(failures))
 
 
@@ -161,7 +178,7 @@ def collect_docx_blocks(doc):
     return blocks
 
 
-def rewrite_docx(uploaded):
+def rewrite_docx(uploaded, progress=None):
     data = uploaded.getvalue()
     if len(data) > MAX_DOCX_BYTES:
         raise RuntimeError(f"The maximum Word file size is {MAX_DOCX_BYTES // (1024 * 1024)} MB.")
@@ -170,6 +187,7 @@ def rewrite_docx(uploaded):
     if not blocks:
         raise RuntimeError("No rewriteable text was found in the DOCX file.")
     replacements = {}
+    total_batches = max(1, (len(blocks) + 19) // 20)
     for start in range(0, len(blocks), 20):
         batch = blocks[start:start + 20]
         payload = "\n\n".join(f"BLOCK[{bid}]\n{item.text}" for bid, item in batch)
@@ -180,6 +198,8 @@ def rewrite_docx(uploaded):
         for match in re.finditer(r"BLOCK\[([^\]]+)\]\s*\n([\s\S]*?)(?=\nBLOCK\[|$)", content):
             value = match.group(2).strip()
             if value: replacements[match.group(1)] = value
+        if progress:
+            progress(min(92, int(((start // 20) + 1) / total_batches * 92)), f"Rewriting Word blocks {min(start + 20, len(blocks))}/{len(blocks)}")
     for bid, item in blocks:
         if bid in replacements:
             replace_paragraph_preserve_runs(item, replacements[bid])
@@ -213,6 +233,18 @@ def replace_paragraph_preserve_runs(paragraph, new_text: str):
         cursor = end
 
 
+
+def show_progress(container, percent: int, label: str):
+    percent = max(0, min(100, int(percent)))
+    container.markdown(f"""
+    <div style="display:flex;align-items:center;gap:14px;margin:12px 0 18px">
+      <div style="width:54px;height:54px;border-radius:50%;background:conic-gradient(#9b3b55 {percent}%,#eadbd2 0);display:grid;place-items:center;flex:none">
+        <div style="width:42px;height:42px;border-radius:50%;background:#fff;display:grid;place-items:center;font-weight:700;color:#6b2737;font-size:12px">{percent}%</div>
+      </div>
+      <div><b>{label}</b><div style="color:#777;font-size:12px">Please keep this tab open.</div></div>
+    </div>
+    """, unsafe_allow_html=True)
+
 st.markdown("# ✦ Natura")
 st.caption("Natural Writing Lab — English rewriting guided by reference samples")
 
@@ -245,13 +277,17 @@ with text_tab:
     if rewrite_clicked:
         if not text.strip(): st.error("Enter some text first.")
         else:
-            with st.spinner("Rewriting..."):
-                try:
-                    result, metrics, changes = rewrite_text(text, mode, level)
-                    st.session_state.natura_output = result
-                    st.session_state.natura_metrics = metrics
-                    st.session_state.natura_changes = changes
-                except Exception as exc: st.error(str(exc))
+            progress_box = st.empty()
+            show_progress(progress_box, 8, "Preparing the rewrite...")
+            try:
+                show_progress(progress_box, 18, "Applying Natura style rules...")
+                result, metrics, changes = rewrite_text(text, mode, level)
+                show_progress(progress_box, 94, "Finalizing metrics and change log...")
+                st.session_state.natura_output = result
+                st.session_state.natura_metrics = metrics
+                st.session_state.natura_changes = changes
+                show_progress(progress_box, 100, "Rewrite complete")
+            except Exception as exc: st.error(str(exc))
     if st.session_state.get("natura_output"):
         st.subheader("Refined version")
         st.text_area("Output", value=st.session_state.natura_output, height=300)
@@ -270,13 +306,15 @@ with text_tab:
 with word_tab:
     uploaded = st.file_uploader("Upload a Word document", type=["docx"])
     if uploaded and st.button("Rewrite and download Word file", type="primary"):
-        with st.spinner("Rewriting every document block..."):
-            try:
-                rewritten, block_count, replaced_count = rewrite_docx(uploaded)
-                stem = Path(uploaded.name).stem
-                st.download_button("Download rewritten DOCX", rewritten, f"{stem}_Natura.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-                st.success(f"The complete Word document was rewritten successfully: {replaced_count}/{block_count} text blocks updated.")
-            except Exception as exc: st.error(str(exc))
+        progress_box = st.empty()
+        show_progress(progress_box, 5, "Reading the Word document...")
+        try:
+            rewritten, block_count, replaced_count = rewrite_docx(uploaded, progress=lambda pct, label: show_progress(progress_box, pct, label))
+            show_progress(progress_box, 100, "Word rewrite complete")
+            stem = Path(uploaded.name).stem
+            st.download_button("Download rewritten DOCX", rewritten, f"{stem}_Natura.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            st.success(f"The complete Word document was rewritten successfully: {replaced_count}/{block_count} text blocks updated.")
+        except Exception as exc: st.error(str(exc))
 
 st.divider()
 st.caption("English interface · Preserve meaning, references, and document structure · Review generated text before publication")
