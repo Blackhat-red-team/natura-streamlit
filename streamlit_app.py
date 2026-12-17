@@ -63,13 +63,40 @@ def corpus_context(text: str) -> str:
     return "\n\nAdditional corpus evidence:\n" + "\n\n".join(sample[:900] for _, sample in scored[:3]) if scored else ""
 
 
-def client_and_model():
-    key = get_secret("OPENAI_API_KEY")
-    if not key:
-        raise RuntimeError("Add OPENAI_API_KEY in Streamlit Secrets before using Natura.")
-    base = get_secret("OPENAI_API_BASE", "https://api.openai.com/v1")
-    model = get_secret("OPENAI_MODEL", "gpt-4o-mini")
-    return OpenAI(api_key=key, base_url=base, timeout=120.0, max_retries=2), model
+def provider_configs():
+    providers = [
+        ("OpenAI", "OPENAI_API_KEY", "OPENAI_API_BASE", "OPENAI_MODEL", "https://api.openai.com/v1", "gpt-4o-mini"),
+        ("Gemini", "GEMINI_API_KEY", "GEMINI_API_BASE", "GEMINI_MODEL", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash"),
+        ("OpenRouter", "OPENROUTER_API_KEY", "OPENROUTER_API_BASE", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-8b-instruct:free"),
+        ("Groq", "GROQ_API_KEY", "GROQ_API_BASE", "GROQ_MODEL", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+        ("DeepSeek", "DEEPSEEK_API_KEY", "DEEPSEEK_API_BASE", "DEEPSEEK_MODEL", "https://api.deepseek.com", "deepseek-chat"),
+    ]
+    result = []
+    for name, key_name, base_name, model_name, default_base, default_model in providers:
+        key = get_secret(key_name)
+        if key:
+            result.append({"name": name, "key": key, "base": get_secret(base_name, default_base), "model": get_secret(model_name, default_model)})
+    return result
+
+
+def chat_completion(messages, temperature=0.88, max_tokens=None):
+    configs = provider_configs()
+    if not configs:
+        raise RuntimeError("Add at least one provider API key in Streamlit Secrets.")
+    failures = []
+    for cfg in configs:
+        try:
+            client = OpenAI(api_key=cfg["key"], base_url=cfg["base"], timeout=120.0, max_retries=2)
+            kwargs = {"model": cfg["model"], "temperature": temperature, "messages": messages}
+            if max_tokens: kwargs["max_tokens"] = max_tokens
+            response = client.chat.completions.create(**kwargs)
+            content = response.choices[0].message.content if response.choices else ""
+            if content:
+                return content, cfg["name"]
+            failures.append(f"{cfg['name']}: empty response")
+        except Exception as exc:
+            failures.append(f"{cfg['name']}: {type(exc).__name__}")
+    raise RuntimeError("All configured AI providers failed. Check API keys, quotas, model names, and Logs. " + " | ".join(failures))
 
 
 def text_metrics(original: str, output: str) -> dict:
@@ -94,15 +121,14 @@ def change_log(mode: str) -> list[str]:
 def rewrite_text(text: str, mode: str, level: str):
     if len(text) > MAX_TEXT_CHARS:
         raise RuntimeError(f"The maximum is {MAX_TEXT_CHARS:,} characters per operation.")
-    client, model = client_and_model()
     extra = "For code, preserve behavior and output; improve names, structure, and comments only." if mode == "Code" else "Preserve the document structure and references."
     prompt = f"{STYLE_RULES}{corpus_context(text)}\n\nContent type: {mode}. Intervention level: {level}. {extra}\n\nINPUT:\n{text}"
-    response = client.chat.completions.create(model=model, temperature=0.88, messages=[
+    response, provider = chat_completion([
         {"role": "system", "content": "You are Natura's rewriting engine. Return only the final English rewrite."},
         {"role": "user", "content": prompt},
     ])
-    output = (response.choices[0].message.content or text).strip()
-    return output, text_metrics(text, output), change_log(mode)
+    output = response.strip() or text
+    return output, text_metrics(text, output), change_log(mode) + [f"Provider used: {provider}"]
 
 
 def iter_blocks(parent):
@@ -143,19 +169,14 @@ def rewrite_docx(uploaded):
     blocks = collect_docx_blocks(doc)
     if not blocks:
         raise RuntimeError("No rewriteable text was found in the DOCX file.")
-    client, model = client_and_model()
     replacements = {}
     for start in range(0, len(blocks), 20):
         batch = blocks[start:start + 20]
         payload = "\n\n".join(f"BLOCK[{bid}]\n{item.text}" for bid, item in batch)
-        response = client.chat.completions.create(
-            model=model, temperature=0.88,
-            messages=[
-                {"role": "system", "content": STYLE_RULES + corpus_context(" ".join(item.text for _, item in batch)) + "\nKeep every BLOCK[id] exactly once. Do not merge or split blocks. Return only the marked blocks."},
-                {"role": "user", "content": payload},
-            ],
-        )
-        content = response.choices[0].message.content or ""
+        content, _provider = chat_completion([
+            {"role": "system", "content": STYLE_RULES + corpus_context(" ".join(item.text for _, item in batch)) + "\nKeep every BLOCK[id] exactly once. Do not merge or split blocks. Return only the marked blocks."},
+            {"role": "user", "content": payload},
+        ])
         for match in re.finditer(r"BLOCK\[([^\]]+)\]\s*\n([\s\S]*?)(?=\nBLOCK\[|$)", content):
             value = match.group(2).strip()
             if value: replacements[match.group(1)] = value
@@ -201,6 +222,8 @@ with st.sidebar:
     level = st.selectbox("Intervention level", ["Light", "Balanced", "Strong"], index=1)
     st.divider()
     st.write("Natura applies rhythmic variation, lexical precision, syntactic restructuring, and guided stylistic editing.")
+    configured = provider_configs()
+    st.caption(f"AI failover providers configured: {len(configured)}")
 
 text_tab, word_tab = st.tabs(["Rewrite text", "Rewrite Word file"])
 with text_tab:
