@@ -3,6 +3,7 @@ import json
 import os
 import re
 import zipfile
+from difflib import SequenceMatcher
 from copy import deepcopy
 from pathlib import Path
 
@@ -135,17 +136,50 @@ def change_log(mode: str) -> list[str]:
     return ["Varied sentence length and paragraph rhythm", "Improved lexical precision and reduced repetition", "Restructured sentence openings and syntax", "Reduced formulaic transitions while preserving meaning"]
 
 
+def rewrite_similarity(a: str, b: str) -> float:
+    a_norm = re.sub(r"\s+", " ", a.lower()).strip()
+    b_norm = re.sub(r"\s+", " ", b.lower()).strip()
+    return SequenceMatcher(None, a_norm, b_norm).ratio()
+
+
 def rewrite_text(text: str, mode: str, level: str):
     if len(text) > MAX_TEXT_CHARS:
         raise RuntimeError(f"The maximum is {MAX_TEXT_CHARS:,} characters per operation.")
     extra = "For code, preserve behavior and output; improve names, structure, and comments only." if mode == "Code" else "Preserve the document structure and references."
-    prompt = f"{STYLE_RULES}{corpus_context(text)}\n\nContent type: {mode}. Intervention level: {level}. {extra}\n\nINPUT:\n{text}"
-    response, provider = chat_completion([
-        {"role": "system", "content": "You are Natura's rewriting engine. Return only the final English rewrite."},
-        {"role": "user", "content": prompt},
-    ])
-    output = response.strip() or text
-    return output, text_metrics(text, output), change_log(mode) + [f"Provider used: {provider}"]
+    base_prompt = f"""{STYLE_RULES}{corpus_context(text)}
+
+Content type: {mode}. Intervention level: {level}. {extra}
+
+NON-NEGOTIABLE OUTPUT REQUIREMENTS:
+- Produce a genuine rewrite, not a proofread or lightly edited copy.
+- Change sentence openings, syntax, clause order, paragraph rhythm, and repeated vocabulary.
+- Keep all facts, numbers, names, citations, and technical meaning unchanged.
+- Do not return the input unchanged. Do not explain what you changed.
+
+INPUT TEXT START
+{text}
+INPUT TEXT END"""
+    prompts = [base_prompt, base_prompt + """
+
+The previous attempt was too close to the input. Rewrite again more decisively. Target at least 25% different wording while preserving every fact. Combine short and long sentences, avoid stock transitions, and choose less predictable but precise phrasing."""]
+    candidates = []
+    for prompt in prompts:
+        response, provider = chat_completion([
+            {"role": "system", "content": "You are Natura's strict English rewriting engine. Return only the rewritten text."},
+            {"role": "user", "content": prompt},
+        ])
+        output = response.strip()
+        if output:
+            candidates.append((rewrite_similarity(text, output), output, provider))
+        if output and rewrite_similarity(text, output) < 0.82:
+            metrics = text_metrics(text, output)
+            return output, metrics, change_log(mode) + [f"Provider used: {provider}", "Rejected near-duplicate drafts and selected a materially rewritten version"]
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        similarity, output, provider = candidates[0]
+        if similarity < 0.93:
+            return output, text_metrics(text, output), change_log(mode) + [f"Provider used: {provider}", "Applied a controlled rewrite while preserving the source meaning"]
+    raise RuntimeError("The model returned a near-duplicate instead of a genuine rewrite. Try again or switch to another provider/model.")
 
 
 def iter_blocks(parent):
@@ -192,7 +226,7 @@ def rewrite_docx(uploaded, progress=None):
         batch = blocks[start:start + 20]
         payload = "\n\n".join(f"BLOCK[{bid}]\n{item.text}" for bid, item in batch)
         content, _provider = chat_completion([
-            {"role": "system", "content": STYLE_RULES + corpus_context(" ".join(item.text for _, item in batch)) + "\nKeep every BLOCK[id] exactly once. Do not merge or split blocks. Return only the marked blocks."},
+            {"role": "system", "content": STYLE_RULES + corpus_context(" ".join(item.text for _, item in batch)) + "\nKeep every BLOCK[id] exactly once. Do not merge or split blocks. Return only the marked blocks. Each block must be genuinely rewritten: change syntax, sentence openings, rhythm, and repeated wording while preserving facts and citations. Never copy a block unchanged unless it is code whose behavior would be altered."},
             {"role": "user", "content": payload},
         ])
         for match in re.finditer(r"BLOCK\[([^\]]+)\]\s*\n([\s\S]*?)(?=\nBLOCK\[|$)", content):
