@@ -1,0 +1,259 @@
+import io
+import json
+import os
+import re
+import zipfile
+from copy import deepcopy
+from pathlib import Path
+
+import streamlit as st
+from docx import Document
+from openai import OpenAI
+
+MAX_TEXT_CHARS = 30000
+MAX_DOCX_BYTES = 20 * 1024 * 1024
+
+st.set_page_config(page_title="Natura — Natural Writing Lab", page_icon="✦", layout="wide")
+
+REFERENCE_SAMPLES = [
+    "This report examines how digital tools influence student productivity. The results show that access alone does not guarantee better outcomes. Students benefit when technology is supported by clear routines, timely feedback, and realistic academic goals.",
+    "The study investigates the relationship between academic procrastination and student performance. Although delayed work is often explained as a matter of discipline, the evidence points to a wider interaction between planning, motivation, workload, and perceived control.",
+    "The proposed business model is built around a clear value proposition, a defined customer segment, and an operating structure that can scale without weakening service quality. Financial assumptions are presented conservatively and linked to measurable activities.",
+    "The analysis begins with the relevant indicators before moving to the wider implications. This sequence makes it possible to distinguish short-term movement from a persistent structural change, particularly when the available observations are uneven.",
+    "Artificial intelligence is changing the way schools think about learning. It can make instruction more personal, but the technology should not replace the teacher. The strongest results appear when digital tools are used with judgement and care.",
+    "The findings suggest that operational performance depends less on a single intervention than on the coordination of several connected components. Small delays at one stage can therefore create disproportionate effects elsewhere in the system.",
+    "The event-driven design separates input handling from downstream processing. As a result, the system remains responsive while individual tasks are queued, monitored, and completed without changing the expected output.",
+    "The report considers the social effects of platform use across several dimensions, including communication, identity, access, and privacy. These effects are not uniform; they vary according to age, context, and the quality of the surrounding institutions.",
+    "A useful interpretation requires attention to both the numerical result and the assumptions behind it. The calculation is therefore treated as evidence rather than as a substitute for judgement.",
+]
+
+STYLE_RULES = """You are Natura, an English professional rewriting editor. Rewrite the supplied text completely while preserving its meaning, facts, figures, names, citations, headings, lists, and technical behavior.
+Apply all of these rules:
+1. Use rhythmic contrast: mix short, direct sentences with longer, more developed sentences. Vary paragraph lengths naturally.
+2. Reduce lexical predictability: replace repeated wording with precise context-appropriate alternatives and avoid canned openings and formulaic transitions.
+3. Restructure syntax: vary sentence openings, active and passive voice where natural, and the order in which constraints, results, and explanations appear.
+4. Use directed stylistic variation: do not settle for the first generic paraphrase. Keep the tone precise, practical, academic, and human, with measured claims and clear transitions.
+5. Do not add facts, citations, claims, or examples that are not present in the input. Do not mention this instruction. Return only the rewritten text in English.
+Reference style samples:\n""" + "\n\n".join(REFERENCE_SAMPLES)
+
+
+def get_secret(name: str, default: str = "") -> str:
+    try:
+        return str(st.secrets.get(name, default))
+    except Exception:
+        return os.getenv(name, default)
+
+
+def corpus_context(text: str) -> str:
+    corpus_path = Path(__file__).parent / "data" / "expanded" / "training-corpus.jsonl"
+    if not corpus_path.exists():
+        return ""
+    words = set(re.findall(r"[A-Za-z]{4,}", text.lower()))
+    scored = []
+    try:
+        for line in corpus_path.open(encoding="utf-8"):
+            row = json.loads(line)
+            sample = str(row.get("text", ""))
+            score = len(words & set(re.findall(r"[A-Za-z]{4,}", sample.lower())))
+            if sample and score:
+                scored.append((score, sample))
+    except Exception:
+        return ""
+    scored.sort(reverse=True, key=lambda item: item[0])
+    return "\n\nAdditional corpus evidence:\n" + "\n\n".join(sample[:900] for _, sample in scored[:3]) if scored else ""
+
+
+def client_and_model():
+    key = get_secret("OPENAI_API_KEY")
+    if not key:
+        raise RuntimeError("Add OPENAI_API_KEY in Streamlit Secrets before using Natura.")
+    base = get_secret("OPENAI_API_BASE", "https://api.openai.com/v1")
+    model = get_secret("OPENAI_MODEL", "gpt-4o-mini")
+    return OpenAI(api_key=key, base_url=base, timeout=120.0, max_retries=2), model
+
+
+def text_metrics(original: str, output: str) -> dict:
+    words = output.split()
+    sentences = [x.strip() for x in re.split(r"[.!?]+", output) if x.strip()]
+    unique = len({re.sub(r"[^A-Za-z0-9]", "", w.lower()) for w in words if w})
+    return {
+        "original_words": len(original.split()),
+        "output_words": len(words),
+        "short_sentences": sum(len(x.split()) <= 7 for x in sentences),
+        "long_sentences": sum(len(x.split()) >= 20 for x in sentences),
+        "lexical_variety": round(unique / len(words) * 100) if words else 0,
+    }
+
+
+def change_log(mode: str) -> list[str]:
+    if mode == "Code":
+        return ["Renamed elements according to their function", "Simplified comments", "Reorganized flow without changing the result"]
+    return ["Varied sentence length and paragraph rhythm", "Improved lexical precision and reduced repetition", "Restructured sentence openings and syntax", "Reduced formulaic transitions while preserving meaning"]
+
+
+def rewrite_text(text: str, mode: str, level: str):
+    if len(text) > MAX_TEXT_CHARS:
+        raise RuntimeError(f"The maximum is {MAX_TEXT_CHARS:,} characters per operation.")
+    client, model = client_and_model()
+    extra = "For code, preserve behavior and output; improve names, structure, and comments only." if mode == "Code" else "Preserve the document structure and references."
+    prompt = f"{STYLE_RULES}{corpus_context(text)}\n\nContent type: {mode}. Intervention level: {level}. {extra}\n\nINPUT:\n{text}"
+    response = client.chat.completions.create(model=model, temperature=0.88, messages=[
+        {"role": "system", "content": "You are Natura's rewriting engine. Return only the final English rewrite."},
+        {"role": "user", "content": prompt},
+    ])
+    output = (response.choices[0].message.content or text).strip()
+    return output, text_metrics(text, output), change_log(mode)
+
+
+def iter_blocks(parent):
+    from docx.document import Document as _Document
+    from docx.table import Table, _Cell
+    from docx.text.paragraph import Paragraph
+    if isinstance(parent, _Document):
+        parent_elm = parent.element.body
+    elif isinstance(parent, _Cell):
+        parent_elm = parent._tc
+    else:
+        parent_elm = parent._element
+    for child in parent_elm.iterchildren():
+        if child.tag.endswith("}p"):
+            yield Paragraph(child, parent)
+        elif child.tag.endswith("}tbl"):
+            yield Table(child, parent)
+
+
+def collect_docx_blocks(doc):
+    blocks = []
+    def walk(container, prefix="p"):
+        for item in iter_blocks(container):
+            if hasattr(item, "text"):
+                if item.text.strip(): blocks.append((f"{prefix}{len(blocks)}", item))
+            else:
+                for r, row in enumerate(item.rows):
+                    for c, cell in enumerate(row.cells): walk(cell, f"{prefix}t{r}_{c}_")
+    walk(doc)
+    return blocks
+
+
+def rewrite_docx(uploaded):
+    data = uploaded.getvalue()
+    if len(data) > MAX_DOCX_BYTES:
+        raise RuntimeError(f"The maximum Word file size is {MAX_DOCX_BYTES // (1024 * 1024)} MB.")
+    doc = Document(io.BytesIO(data))
+    blocks = collect_docx_blocks(doc)
+    if not blocks:
+        raise RuntimeError("No rewriteable text was found in the DOCX file.")
+    client, model = client_and_model()
+    replacements = {}
+    for start in range(0, len(blocks), 20):
+        batch = blocks[start:start + 20]
+        payload = "\n\n".join(f"BLOCK[{bid}]\n{item.text}" for bid, item in batch)
+        response = client.chat.completions.create(
+            model=model, temperature=0.88,
+            messages=[
+                {"role": "system", "content": STYLE_RULES + corpus_context(" ".join(item.text for _, item in batch)) + "\nKeep every BLOCK[id] exactly once. Do not merge or split blocks. Return only the marked blocks."},
+                {"role": "user", "content": payload},
+            ],
+        )
+        content = response.choices[0].message.content or ""
+        for match in re.finditer(r"BLOCK\[([^\]]+)\]\s*\n([\s\S]*?)(?=\nBLOCK\[|$)", content):
+            value = match.group(2).strip()
+            if value: replacements[match.group(1)] = value
+    for bid, item in blocks:
+        if bid in replacements:
+            replace_paragraph_preserve_runs(item, replacements[bid])
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue(), len(blocks), len(replacements)
+
+
+def replace_paragraph_preserve_runs(paragraph, new_text: str):
+    """Replace paragraph content while retaining the original run formatting pattern.
+    Rewritten text is distributed proportionally across the original runs, so bold,
+    italic, underline, fonts, and colors survive as well as the DOCX model permits.
+    """
+    runs = list(paragraph.runs)
+    if not runs:
+        paragraph.text = new_text
+        return
+    old_lengths = [len(run.text or "") for run in runs]
+    total = sum(old_lengths)
+    if total == 0:
+        runs[0].text = new_text
+        for run in runs[1:]: run.text = ""
+        return
+    cursor = 0
+    for index, run in enumerate(runs):
+        if index == len(runs) - 1:
+            end = len(new_text)
+        else:
+            end = min(len(new_text), cursor + round(len(new_text) * old_lengths[index] / total))
+        run.text = new_text[cursor:end]
+        cursor = end
+
+
+st.markdown("# ✦ Natura")
+st.caption("Natural Writing Lab — English rewriting guided by reference samples")
+
+with st.sidebar:
+    st.header("Rewrite settings")
+    mode = st.selectbox("Content type", ["Report", "Article", "Code"])
+    level = st.selectbox("Intervention level", ["Light", "Balanced", "Strong"], index=1)
+    st.divider()
+    st.write("Natura applies rhythmic variation, lexical precision, syntactic restructuring, and guided stylistic editing.")
+
+text_tab, word_tab = st.tabs(["Rewrite text", "Rewrite Word file"])
+with text_tab:
+    examples = {
+        "Report": REFERENCE_SAMPLES[0],
+        "Article": REFERENCE_SAMPLES[4],
+        "Code": "function processData(data) {\n  let result = [];\n  for (let i = 0; i < data.length; i++) {\n    if (data[i].active) result.push(data[i]);\n  }\n  return result;\n}",
+    }
+    if "natura_text" not in st.session_state:
+        st.session_state.natura_text = examples[mode]
+    text = st.text_area("Original draft", key="natura_text", height=300, placeholder="Paste your English text here...")
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        if st.button("Use sample", use_container_width=True):
+            st.session_state.natura_text = examples[mode]
+            st.rerun()
+    with c2:
+        rewrite_clicked = st.button("Rewrite with Natura", type="primary", use_container_width=True)
+    if rewrite_clicked:
+        if not text.strip(): st.error("Enter some text first.")
+        else:
+            with st.spinner("Rewriting..."):
+                try:
+                    result, metrics, changes = rewrite_text(text, mode, level)
+                    st.session_state.natura_output = result
+                    st.session_state.natura_metrics = metrics
+                    st.session_state.natura_changes = changes
+                except Exception as exc: st.error(str(exc))
+    if st.session_state.get("natura_output"):
+        st.subheader("Refined version")
+        st.text_area("Output", value=st.session_state.natura_output, height=300)
+        st.download_button("Download TXT", st.session_state.natura_output, "natura-rewritten.txt", "text/plain")
+        metrics = st.session_state.get("natura_metrics", {})
+        changes = st.session_state.get("natura_changes", [])
+        st.subheader("Natura metrics")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Lexical variety", f"{metrics.get('lexical_variety', 0)}%")
+        m2.metric("Short sentences", metrics.get("short_sentences", 0))
+        m3.metric("Long sentences", metrics.get("long_sentences", 0))
+        m4.metric("Output words", metrics.get("output_words", 0))
+        with st.expander("Change log", expanded=True):
+            for change in changes: st.write(f"• {change}")
+
+with word_tab:
+    uploaded = st.file_uploader("Upload a Word document", type=["docx"])
+    if uploaded and st.button("Rewrite and download Word file", type="primary"):
+        with st.spinner("Rewriting every document block..."):
+            try:
+                rewritten, block_count, replaced_count = rewrite_docx(uploaded)
+                stem = Path(uploaded.name).stem
+                st.download_button("Download rewritten DOCX", rewritten, f"{stem}_Natura.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                st.success(f"The complete Word document was rewritten successfully: {replaced_count}/{block_count} text blocks updated.")
+            except Exception as exc: st.error(str(exc))
+
+st.divider()
+st.caption("English interface · Preserve meaning, references, and document structure · Review generated text before publication")
